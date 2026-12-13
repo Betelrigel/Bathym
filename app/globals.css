@@ -1,0 +1,51 @@
+@import "tailwindcss";
+
+@theme {
+  --color-abyss: #04070d;
+  --color-panel: rgb(10 15 25 / 0.78);
+  --color-ink: #e6edf5;
+  --color-ink-2: #93a1b3;
+  --color-ink-3: #5d6b7e;
+  --color-route: #22d3ee;
+  --color-gap: #f59e0b;
+  --font-sans: ui-sans-serif, system-ui, "Segoe UI", Inter, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "SF Mono", monospace;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--color-abyss);
+  color: var(--color-ink);
+  overflow: hidden;
+}
+
+.glass {
+  background: var(--color-panel);
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border: 1px solid rgb(255 255 255 / 0.08);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* MapLibre attribution, restyled for the dark canvas */
+.maplibregl-ctrl-attrib {
+  background: rgb(4 7 13 / 0.6) !important;
+  color: #5d6b7e !important;
+  font-size: 10px;
+}
+.maplibregl-ctrl-attrib a {
+  color: #93a1b3 !important;
+}
+
+.scroll-thin::-webkit-scrollbar {
+  width: 6px;
+}
+.scroll-thin::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / 0.12);
+  border-radius: 3px;
+}

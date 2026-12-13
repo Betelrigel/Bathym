@@ -1,0 +1,33 @@
+name: Refresh data
+
+# Rebuilds data/*.json from free sources (PortWatch, World Bank, NOAA ERDDAP, AISStream)
+# and commits the result; Vercel redeploys on the push.
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r scripts/requirements.txt websockets
+      - name: AIS snapshot (skipped when the secret is missing)
+        env:
+          AISSTREAM_API_KEY: ${{ secrets.AISSTREAM_API_KEY }}
+        run: python scripts/ais_snapshot.py --minutes 10
+      - run: python scripts/preprocess.py
+      - name: Commit changes
+        run: |
+          git config user.name "bathym-bot"
+          git config user.email "bathym-bot@users.noreply.github.com"
+          git add data/*.json
+          git diff --cached --quiet || git commit -m "data: scheduled refresh"
+          git push

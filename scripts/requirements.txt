@@ -1,0 +1,7 @@
+searoute>=1.6
+# optional: only needed when data/raw/gebco_tid.nc is present
+# xarray
+# netCDF4
+# numpy
+# optional: only for scripts/ais_snapshot.py
+# websockets>=12
