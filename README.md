@@ -57,6 +57,13 @@ For stdio-only clients, use `npx -y mcp-remote https://<your-app>.vercel.app/api
 1. Push to GitHub and import the repo in Vercel. No environment variables are needed.
 2. Optional: add an `AISSTREAM_API_KEY` repository secret (free at aisstream.io) so the weekly workflow records a real AIS snapshot instead of simulated vessels.
 
+## Live Vessel Overview (entry view)
+
+Bathym opens on a live overview of vessels under way, drawn as arrows oriented by course over ground. Clicking the logo returns to it. The browser polls `GET /api/vessels/live` (GeoJSON, CDN-cached for 20 s) every 25 s and dead-reckons each ship forward from its speed and course in between.
+
+- **Live AIS:** set `AISSTREAM_API_KEY` as a Vercel environment variable. Each uncached request samples the AISStream.io WebSocket for about 3.5 s and merges reports into a warm cache.
+- **Fallback:** with no key, an AISStream error or rate limit, or too few reports, the endpoint serves a simulated fleet from `data/live-fallback.json`, advanced along real sea lanes by wall-clock time. The badge says "Simulated". Rebuild the fleet with `python scripts/build_live_fallback.py`.
+
 ## Data and methods: what is real and what is modelled
 
 - **Routing graph:** Eurostat SeaRoute "marnet" network, shipped in the `searoute` package, compressed to about 6.5k nodes. Arctic passages and the Volga–Don canal are blocked by default. Routes are planning-grade, not for navigation.

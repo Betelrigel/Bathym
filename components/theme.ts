@@ -1,4 +1,6 @@
 export type Tab = "routes" | "bathymetry" | "chokepoints";
+/** Tabs plus the Live Vessel Overview entry view (reached on load and via the logo). */
+export type View = Tab | "live-overview";
 
 export const TABS: { id: Tab; label: string }[] = [
   { id: "routes", label: "Safe Routes" },

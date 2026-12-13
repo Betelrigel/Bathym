@@ -5,7 +5,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type ChokeAnalysis, type ChokeList, type DensityData, type GapsOk, type RouteOk, type VesselsData, type BathyCells } from "@/lib/api";
 import type { MapViewHandle } from "./MapView";
 import { ChokePanel, GapsPanel, RoutesPanel } from "./panels";
-import { TABS, type Tab } from "./theme";
+import { TABS, type Tab, type View } from "./theme";
+import { LiveBadge, useLiveOverview } from "./LiveOverview";
 
 const MapView = dynamic(() => import("./MapView"), { ssr: false });
 
@@ -16,7 +17,7 @@ export type Selection =
 
 export default function BathymApp() {
   const mapRef = useRef<MapViewHandle>(null);
-  const [tab, setTab] = useState<Tab>("routes");
+  const [tab, setTab] = useState<View>("live-overview");
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [selection, setSelection] = useState<Selection>(null);
 
@@ -63,6 +64,14 @@ export default function BathymApp() {
     [selectCorridor],
   );
 
+  const live = useLiveOverview(tab === "live-overview");
+
+  const goHome = () => {
+    setTab("live-overview");
+    setSelection(null);
+    mapRef.current?.flyTo(62, 14, 1.9);
+  };
+
   const switchTab = (t: Tab) => {
     setTab(t);
     setSelection(null);
@@ -85,17 +94,26 @@ export default function BathymApp() {
         selectedCorridor={selectedCorridor}
         simulation={simulation}
         onPick={onPick}
+        extraLayers={live.layers}
+        extraTooltip={live.tooltip}
       />
 
+      {tab === "live-overview" && <LiveBadge state={live} />}
+
       {/* floating top navigation */}
-      <nav className="glass pointer-events-auto absolute left-1/2 top-4 z-20 flex -translate-x-1/2 items-center gap-1 rounded-full p-1 pl-4 shadow-2xl shadow-black/40">
-        <span className="mr-2 flex items-center gap-2 text-sm font-semibold tracking-wide">
+      <nav className="glass pointer-events-auto absolute left-1/2 top-4 z-20 flex w-max -translate-x-1/2 items-center gap-1 rounded-full p-1 pl-4 shadow-2xl shadow-black/40">
+        <button
+          onClick={goHome}
+          aria-label="Bathym: live vessel overview"
+          aria-current={tab === "live-overview" ? "page" : undefined}
+          className="mr-2 flex items-center gap-2 rounded-full text-sm font-semibold tracking-wide transition-opacity hover:opacity-80"
+        >
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden className="text-route">
             <path d="M2 15c3 0 3-2 6-2s3 2 6 2 3-2 6-2M2 19c3 0 3-2 6-2s3 2 6 2 3-2 6-2" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
             <path d="M12 3v7m0 0-3-3m3 3 3-3" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
           </svg>
           Bathym
-        </span>
+        </button>
         <div role="tablist" className="flex gap-1">
           {TABS.map((t) => (
             <button
@@ -111,6 +129,7 @@ export default function BathymApp() {
             </button>
           ))}
         </div>
+        {tab !== "live-overview" && (
         <button
           onClick={() => setDrawerOpen((o) => !o)}
           aria-label={drawerOpen ? "Close panel" : "Open panel"}
@@ -121,9 +140,11 @@ export default function BathymApp() {
             <path d="M15 4v16" stroke="currentColor" strokeWidth="2" />
           </svg>
         </button>
+        )}
       </nav>
 
-      {/* collapsible right drawer */}
+      {/* collapsible right drawer (tabs only; the live overview stays chrome-free) */}
+      {tab !== "live-overview" && (
       <aside
         className={`glass scroll-thin absolute bottom-4 right-4 top-20 z-10 w-[380px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl shadow-2xl shadow-black/50 transition-transform duration-300 ${
           drawerOpen ? "translate-x-0" : "translate-x-[calc(100%+2rem)]"
@@ -185,6 +206,7 @@ export default function BathymApp() {
           )}
         </div>
       </aside>
+      )}
     </main>
   );
 }

@@ -8,7 +8,7 @@ import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from "rea
 import MapGL, { useControl, type MapRef } from "react-map-gl/maplibre";
 import type { StyleSpecification } from "maplibre-gl";
 import type { DensityData, GapsOk, RouteOk, VesselsData, ChokeList } from "@/lib/api";
-import { VESSEL_COLORS, vesselClass, vulnTier, TIER_RGB, type Tab } from "./theme";
+import { VESSEL_COLORS, vesselClass, vulnTier, TIER_RGB, type View } from "./theme";
 
 export interface MapViewHandle {
   bounds(): { min_lon: number; min_lat: number; max_lon: number; max_lat: number } | null;
@@ -17,7 +17,7 @@ export interface MapViewHandle {
 }
 
 export interface MapViewProps {
-  tab: Tab;
+  tab: View;
   relief3d: boolean;
   exaggeration: number;
   density: DensityData | null;
@@ -29,6 +29,10 @@ export interface MapViewProps {
   selectedCorridor: string | null;
   simulation: { baseline: RouteOk | null; detour: RouteOk | null } | null;
   onPick: (kind: "vessel" | "corridor" | "gap", object: unknown) => void;
+  /** Extra deck.gl layers drawn on top (used by the Live Vessel Overview). */
+  extraLayers?: Layer[];
+  /** Tooltip for extraLayers; return null to fall through to the built-in tooltips. */
+  extraTooltip?: (info: PickingInfo) => { html: string; style: Record<string, string> } | null;
 }
 
 const TERRARIUM = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png";
@@ -334,6 +338,8 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(p, ref)
   };
 
   const getTooltip = (info: PickingInfo) => {
+    const extra = p.extraTooltip?.(info);
+    if (extra) return extra;
     const o = info.object as Record<string, unknown> | undefined;
     if (!o || !info.layer) return null;
     const style = { background: "rgba(10,15,25,.92)", color: "#e6edf5", fontSize: "12px", borderRadius: "8px", padding: "6px 8px", border: "1px solid rgba(255,255,255,.08)" };
@@ -357,7 +363,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(p, ref)
       renderWorldCopies
       attributionControl={{ compact: true }}
     >
-      <DeckOverlay interleaved layers={layers} onClick={onClick} getTooltip={getTooltip} />
+      <DeckOverlay interleaved layers={p.extraLayers?.length ? [...layers, ...p.extraLayers] : layers} onClick={onClick} getTooltip={getTooltip} />
     </MapGL>
   );
 });
