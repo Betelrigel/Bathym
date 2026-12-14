@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * Live Vessel Overview: the entry view (and logo target).
+ * Live AIS ships, shown as an overlay on the Live Ocean Hazards entry view where a free real feed exists.
  * Polls /api/vessels/live, dead-reckons each vessel forward from SOG + COG between polls,
  * and eases to the next reported fix so ships glide instead of jumping.
  */
@@ -26,7 +26,7 @@ const MAX_DR_MS = 15 * 60 * 1000; // never extrapolate a stale fix further than 
 const M_PER_DEG = 111_320;
 
 /** Categorical, dark-surface steps: three hues + neutral. Identity is also in the tooltip and badge. */
-const CLASSES = {
+export const CLASSES = {
   cargo: { label: "Cargo", hex: "#338ced", rgb: [51, 140, 237] as [number, number, number] },
   tanker: { label: "Tanker", hex: "#e76624", rgb: [231, 102, 36] as [number, number, number] },
   passenger: { label: "Passenger", hex: "#00a888", rgb: [0, 168, 136] as [number, number, number] },
@@ -80,7 +80,7 @@ export interface LiveOverviewState {
   tooltip: (info: PickingInfo) => { html: string; style: Record<string, string> } | null;
   count: number;
   live: boolean | null;
-  source: string;
+  meta: LiveVesselCollection["meta"] | null;
 }
 
 export function useLiveOverview(active: boolean): LiveOverviewState {
@@ -177,46 +177,27 @@ export function useLiveOverview(active: boolean): LiveOverviewState {
   const tooltip = (info: PickingInfo) => {
     if (info.layer?.id !== "live-vessels" || !info.object) return null;
     const p = (info.object as Track).p;
-    const sub = [p.type, `${p.sog} kn`, `${p.cog}°`].join(" · ");
+    const muted = "color:#93a1b3";
+    const ageMin = Math.max(0, Math.round((Date.now() - p.ts) / 60000));
+    const ids = [
+      p.imo ? `IMO ${p.imo}` : null,
+      p.callsign ? `Call sign ${p.callsign}` : null,
+      `MMSI ${p.id}`,
+    ].filter(Boolean).join(" · ");
+    const dims = [p.length_m ? `${p.length_m} m long` : null, p.draught_m ? `draught ${p.draught_m} m` : null].filter(Boolean).join(" · ");
     return {
       html:
-        `<div style="font-weight:600">${esc(p.name)}</div>` +
-        `<div style="color:#93a1b3">${esc(sub)}</div>` +
-        `<div style="margin-top:2px">→ ${esc(p.destination ?? "destination not reported")}</div>`,
-      style: { background: "rgba(10,15,25,.92)", color: "#e6edf5", fontSize: "12px", borderRadius: "8px", padding: "6px 8px", border: "1px solid rgba(255,255,255,.08)" },
+        `<div style="font-weight:600;font-size:13px">${esc(p.name)}</div>` +
+        `<div>${esc(p.flag ? `${p.flag} flag${p.flag_iso2 ? ` (${p.flag_iso2})` : ""}` : "Flag unknown")}</div>` +
+        `<div style="${muted};margin-top:4px">${esc([p.type, p.status].filter(Boolean).join(" · "))}</div>` +
+        `<div style="${muted}">${esc(`${p.sog} kn · course ${p.cog}°`)}</div>` +
+        `<div style="margin-top:4px">→ ${esc(p.destination ?? "destination not reported")}</div>` +
+        (dims ? `<div style="${muted}">${esc(dims)}</div>` : "") +
+        `<div style="${muted};margin-top:4px;font-size:11px">${esc(ids)}</div>` +
+        `<div style="${muted};font-size:11px">${esc(`${p.source} · fix ${ageMin ? `${ageMin} min` : "<1 min"} ago`)}</div>`,
+      style: { background: "rgba(10,15,25,.94)", color: "#e6edf5", fontSize: "12px", lineHeight: "1.45", borderRadius: "8px", padding: "8px 10px", border: "1px solid rgba(255,255,255,.08)", maxWidth: "280px" },
     };
   };
 
-  return { layers, tooltip, count: list.length, live: meta ? meta.live : null, source: meta?.source ?? "" };
-}
-
-/** The only chrome in the overview: a small counter badge (with a compact colour key). */
-export function LiveBadge({ state }: { state: LiveOverviewState }) {
-  return (
-    <div
-      className="glass pointer-events-auto absolute bottom-6 left-4 z-10 flex items-center gap-3 rounded-full px-3.5 py-1.5 text-[12px] shadow-xl shadow-black/40"
-      title={state.source}
-      aria-live="polite"
-    >
-      <span className="flex items-center gap-2">
-        <span className="relative flex h-2 w-2">
-          {state.live && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-route opacity-60" />}
-          <span className={`relative inline-flex h-2 w-2 rounded-full ${state.live ? "bg-route" : "bg-ink-3"}`} />
-        </span>
-        <span className="tabular font-medium">{state.count ? state.count.toLocaleString() : "–"}</span>
-        <span className="text-ink-2">under way</span>
-        <span className="text-ink-3">· {state.live == null ? "loading" : state.live ? "Live AIS" : "Simulated"}</span>
-      </span>
-      <span className="hidden items-center gap-2.5 border-l border-white/10 pl-3 text-ink-3 sm:flex">
-        {(Object.keys(CLASSES) as Cls[]).map((k) => (
-          <span key={k} className="flex items-center gap-1">
-            <svg width="8" height="8" viewBox="0 0 48 48" aria-hidden>
-              <path d="M24 4 L38 42 L24 33 L10 42 Z" fill={CLASSES[k].hex} />
-            </svg>
-            {CLASSES[k].label}
-          </span>
-        ))}
-      </span>
-    </div>
-  );
+  return { layers, tooltip, count: list.length, live: meta ? meta.live : null, meta };
 }

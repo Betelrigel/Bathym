@@ -1,139 +1,280 @@
 /**
- * Live Vessel Overview data source (server-only).
+ * Live Vessel Overview data (server-only). Real AIS only, no simulated ships.
  *
- * Live:     with AISSTREAM_API_KEY set, each call opens the AISStream.io WebSocket for a few
- *           seconds, merges position + static reports into a warm in-memory cache and returns
- *           every vessel currently under way. The HTTP route is CDN-cached for ~20 s, so the
- *           socket is opened at most a few times a minute however many people are watching.
- * Fallback: no key, an AISStream error / rate limit, or too few reports -> a simulated fleet
- *           (data/live-fallback.json) advanced along real sea lanes by wall-clock time, so every
- *           server instance and every poll agrees on where each ship is.
+ * Sources, merged by MMSI (newest fix wins):
+ *  - Digitraffic Marine (Fintraffic, Finland): keyless open REST API, CC BY 4.0. Covers the
+ *    Baltic Sea / Gulf of Finland. Always on.
+ *  - AISStream.io: global WebSocket feed, needs AISSTREAM_API_KEY. Each uncached request
+ *    samples the stream for a few seconds into a warm cache. NOTE: AISStream has announced
+ *    it shuts down on 2026-12-31; after that this source simply returns nothing.
+ *
+ * If every source fails, the last good result held by this server instance is returned
+ * (flagged stale); otherwise an empty collection with an explanation.
+ * The HTTP route is CDN-cached ~20 s, so upstreams are hit at most a few times a minute.
  */
 import "server-only";
-import { readFileSync } from "node:fs";
-import path from "node:path";
+import { flagFromMmsi } from "./mid";
 
 export interface LiveVesselProps {
-  id: string;
+  id: string; // MMSI
   name: string;
-  type: string;
+  flag: string | null; // flag state, from the MMSI's MID
+  flag_iso2: string | null;
+  type: string; // AIS ship type, decoded
+  status: string | null; // AIS navigational status, decoded
   sog: number; // knots
   cog: number; // degrees, 0 = north, clockwise
   destination: string | null;
+  imo: number | null;
+  callsign: string | null;
+  length_m: number | null;
+  draught_m: number | null;
+  source: "AISStream" | "Digitraffic";
   ts: number; // epoch ms of the position fix
 }
 export interface LiveVesselCollection {
   type: "FeatureCollection";
   features: { type: "Feature"; geometry: { type: "Point"; coordinates: [number, number] }; properties: LiveVesselProps }[];
-  meta: { source: string; live: boolean; generated: string; poll_after_s: number; note?: string };
+  meta: {
+    live: boolean; // true when at least one real feed answered for this response
+    stale: boolean; // true when serving this instance's last good result
+    generated: string;
+    poll_after_s: number;
+    sources: { name: string; coverage: string; vessels: number; ok: boolean; note?: string }[];
+  };
 }
 
 const POLL_AFTER_S = 25;
-const MIN_LIVE_VESSELS = 25;
-const MAX_FEATURES = 6000;
-const STALE_MS = 20 * 60 * 1000;
+const MAX_FEATURES = 8000;
+const FIX_MAX_AGE_MS = 20 * 60 * 1000;
+const USER_AGENT = "Bathym/0.1 (open-source maritime viewer)";
 
-/* ------------------------------------------------------------------ live AIS */
+/* ------------------------------------------------------------------ AIS decoding */
 
-interface AisRec {
-  id: number;
-  name: string;
+export function shipTypeLabel(code?: number | null): string {
+  if (code == null || !isFinite(code) || code <= 0) return "unknown type";
+  if (code >= 20 && code <= 29) return "wing-in-ground";
+  if (code === 30) return "fishing";
+  if (code === 31 || code === 32) return "towing";
+  if (code === 33) return "dredging";
+  if (code === 34) return "diving ops";
+  if (code === 35) return "military";
+  if (code === 36) return "sailing";
+  if (code === 37) return "pleasure craft";
+  if (code >= 40 && code <= 49) return "high-speed craft";
+  if (code === 50) return "pilot";
+  if (code === 51) return "search and rescue";
+  if (code === 52) return "tug";
+  if (code === 53) return "port tender";
+  if (code === 55) return "law enforcement";
+  if (code === 58) return "medical transport";
+  if (code >= 60 && code <= 69) return "passenger";
+  if (code >= 70 && code <= 79) return "cargo";
+  if (code >= 80 && code <= 89) return "tanker";
+  return "other";
+}
+
+const NAV_STATUS: Record<number, string> = {
+  0: "under way using engine",
+  1: "at anchor",
+  2: "not under command",
+  3: "restricted manoeuvrability",
+  4: "constrained by draught",
+  5: "moored",
+  6: "aground",
+  7: "engaged in fishing",
+  8: "under way sailing",
+  14: "AIS-SART active",
+};
+const STOPPED_STATUS = new Set([1, 5, 6]);
+
+/** Under way: moving at >= 0.5 kn with a valid speed, and not reporting anchored/moored/aground. */
+function underWay(sog: number, nav?: number | null) {
+  return isFinite(sog) && sog >= 0.5 && sog < 60 && !(nav != null && STOPPED_STATUS.has(nav));
+}
+
+function cleanText(s: unknown): string | null {
+  const t = String(s ?? "").replace(/@+/g, "").replace(/\s+/g, " ").trim();
+  return t || null;
+}
+
+interface Fix {
+  mmsi: number;
   lon: number;
   lat: number;
   sog: number;
   cog: number;
+  nav: number | null;
+  name: string | null;
   t: number;
+  source: LiveVesselProps["source"];
 }
-const positions = new Map<number, AisRec>();
-const statics = new Map<number, { type?: number; destination?: string; name?: string }>();
-let lastPull = 0;
-let backoffUntil = 0;
-let lastError: string | null = null;
-let inflight: Promise<void> | null = null;
-
-function aisTypeLabel(code?: number): string {
-  if (code == null) return "unknown";
-  if (code >= 80 && code <= 89) return "tanker";
-  if (code >= 70 && code <= 79) return "cargo";
-  if (code >= 60 && code <= 69) return "passenger";
-  if (code >= 40 && code <= 49) return "high-speed craft";
-  if (code === 30) return "fishing";
-  if (code === 31 || code === 32 || code === 52) return "tug";
-  if (code === 35) return "military";
-  if (code === 36 || code === 37) return "pleasure craft";
-  return "other";
+interface Static {
+  name?: string | null;
+  type?: number | null;
+  destination?: string | null;
+  imo?: number | null;
+  callsign?: string | null;
+  length_m?: number | null;
+  draught_m?: number | null;
 }
 
-function pullAis(key: string, windowMs = 3500): Promise<void> {
+/** COG first (direction of travel); fall back to heading when COG is "not available" (360). */
+function course(cog: number, heading: number) {
+  if (isFinite(cog) && cog >= 0 && cog < 360) return cog;
+  if (isFinite(heading) && heading >= 0 && heading < 360) return heading;
+  return 0;
+}
+
+/* ------------------------------------------------------------------ Digitraffic (keyless) */
+
+const DT = "https://meri.digitraffic.fi/api/ais/v1";
+let dtStatics: Map<number, Static> | null = null;
+let dtStaticsAt = 0;
+
+async function dtFetch(url: string) {
+  const res = await fetch(url, {
+    headers: { "Digitraffic-User": USER_AGENT, "Accept-Encoding": "gzip" },
+    signal: AbortSignal.timeout(8000),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Digitraffic HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fromDigitraffic(): Promise<{ fixes: Fix[]; statics: Map<number, Static> }> {
+  const since = Date.now() - FIX_MAX_AGE_MS;
+  const [loc, ves] = await Promise.all([
+    dtFetch(`${DT}/locations?from=${since}`),
+    // vessel metadata changes slowly: refresh at most every 30 min per instance
+    !dtStatics || Date.now() - dtStaticsAt > 30 * 60_000 ? dtFetch(`${DT}/vessels`).catch(() => null) : Promise.resolve(null),
+  ]);
+  if (Array.isArray(ves)) {
+    const m = new Map<number, Static>();
+    for (const v of ves) {
+      const a = Number(v.referencePointA) || 0, b = Number(v.referencePointB) || 0;
+      m.set(Number(v.mmsi), {
+        name: cleanText(v.name),
+        type: Number(v.shipType) || null,
+        destination: cleanText(v.destination),
+        imo: Number(v.imo) || null,
+        callsign: cleanText(v.callSign),
+        length_m: a + b > 0 ? a + b : null,
+        draught_m: Number(v.draught) > 0 ? Number(v.draught) / 10 : null,
+      });
+    }
+    dtStatics = m;
+    dtStaticsAt = Date.now();
+  }
+  const fixes: Fix[] = [];
+  for (const f of loc?.features ?? []) {
+    const p = f.properties ?? {};
+    const [lon, lat] = f.geometry?.coordinates ?? [];
+    if (!isFinite(lon) || !isFinite(lat)) continue;
+    fixes.push({
+      mmsi: Number(p.mmsi ?? f.mmsi),
+      lon,
+      lat,
+      sog: Number(p.sog),
+      cog: course(Number(p.cog), Number(p.heading)),
+      nav: p.navStat ?? null,
+      name: null,
+      t: Number(p.timestampExternal) || Date.now(),
+      source: "Digitraffic",
+    });
+  }
+  return { fixes, statics: dtStatics ?? new Map() };
+}
+
+/* ------------------------------------------------------------------ AISStream (global, keyed) */
+
+const aisFixes = new Map<number, Fix>();
+const aisStatics = new Map<number, Static>();
+let aisLastPull = 0;
+let aisBackoffUntil = 0;
+let aisError: string | null = null;
+let aisInflight: Promise<void> | null = null;
+
+function pullAisStream(key: string, windowMs = 3500): Promise<void> {
   return new Promise((resolve) => {
     let done = false;
     let ws: WebSocket | undefined;
     const finish = () => {
       if (done) return;
       done = true;
-      clearTimeout(timer);
+      clearTimeout(hard);
       try { ws?.close(); } catch { /* already closed */ }
-      lastPull = Date.now();
+      aisLastPull = Date.now();
       resolve();
     };
-    const timer = setTimeout(finish, windowMs + 1500);
+    const hard = setTimeout(finish, windowMs + 2000);
     let sock: WebSocket;
     try {
       sock = ws = new WebSocket("wss://stream.aisstream.io/v0/stream");
     } catch (e) {
-      lastError = (e as Error).message;
+      aisError = (e as Error).message;
       return finish();
     }
-    sock.binaryType = "arraybuffer";
+    sock.binaryType = "arraybuffer"; // AISStream sends UTF-8 JSON in binary frames
     sock.onopen = () => {
+      // must arrive within 3 s of connecting; boxes are [[lat, lon], [lat, lon]]
       sock.send(JSON.stringify({
         APIKey: key,
         BoundingBoxes: [[[-90, -180], [90, 180]]],
-        FilterMessageTypes: ["PositionReport", "ShipStaticData"],
+        FilterMessageTypes: ["PositionReport", "StandardClassBPositionReport", "ShipStaticData"],
       }));
+      aisError = null;
       setTimeout(finish, windowMs);
     };
     sock.onerror = () => {
-      lastError = "AISStream connection error";
-      backoffUntil = Date.now() + 60_000;
+      aisError = "connection error";
+      aisBackoffUntil = Date.now() + 60_000;
       finish();
     };
-    sock.onclose = finish;
+    sock.onclose = (ev) => {
+      if (!done && ev.code !== 1000 && ev.reason) aisError = ev.reason;
+      finish();
+    };
     sock.onmessage = (ev) => {
       try {
         const text = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data as ArrayBuffer);
         const msg = JSON.parse(text);
-        if (msg.error) {
-          // invalid key, too many connections, rate limit...
-          lastError = String(msg.error);
-          backoffUntil = Date.now() + 120_000;
+        if (msg.error || msg.Error) {
+          aisError = String(msg.error ?? msg.Error); // invalid key, too many connections, ...
+          aisBackoffUntil = Date.now() + 120_000;
           return finish();
         }
+        const type: string = msg.MessageType;
         const meta = msg.MetaData ?? {};
-        const mmsi = Number(meta.MMSI);
+        const body = msg.Message?.[type] ?? {};
+        const mmsi = Number(meta.MMSI ?? body.UserID);
         if (!mmsi) return;
-        if (msg.MessageType === "PositionReport") {
-          const pr = msg.Message?.PositionReport ?? {};
-          const lat = Number(meta.latitude), lon = Number(meta.longitude);
+        if (type === "PositionReport" || type === "StandardClassBPositionReport") {
+          const lat = Number(meta.Latitude ?? meta.latitude ?? body.Latitude);
+          const lon = Number(meta.Longitude ?? meta.longitude ?? body.Longitude);
           if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) return;
-          const heading = Number(pr.TrueHeading);
-          const cog = Number(pr.Cog);
-          positions.set(mmsi, {
-            id: mmsi,
-            name: String(meta.ShipName ?? "").trim(),
+          aisFixes.set(mmsi, {
+            mmsi,
             lon,
             lat,
-            sog: Number(pr.Sog) || 0,
-            // COG first (direction of travel); fall back to heading when COG is "not available"
-            cog: isFinite(cog) && cog < 360 ? cog : isFinite(heading) && heading < 360 ? heading : 0,
+            sog: Number(body.Sog),
+            cog: course(Number(body.Cog), Number(body.TrueHeading)),
+            nav: type === "PositionReport" ? Number(body.NavigationalStatus) : null,
+            name: cleanText(meta.ShipName),
             t: Date.now(),
+            source: "AISStream",
           });
-        } else if (msg.MessageType === "ShipStaticData") {
-          const sd = msg.Message?.ShipStaticData ?? {};
-          statics.set(mmsi, {
-            type: Number(sd.Type) || undefined,
-            destination: String(sd.Destination ?? "").replace(/@+/g, "").trim() || undefined,
-            name: String(sd.Name ?? "").trim() || undefined,
+        } else if (type === "ShipStaticData") {
+          const dim = body.Dimension ?? {};
+          const len = (Number(dim.A) || 0) + (Number(dim.B) || 0);
+          aisStatics.set(mmsi, {
+            name: cleanText(body.Name),
+            type: Number(body.Type) || null,
+            destination: cleanText(body.Destination),
+            imo: Number(body.ImoNumber) || null,
+            callsign: cleanText(body.CallSign),
+            length_m: len > 0 ? len : null,
+            draught_m: Number(body.MaximumStaticDraught) > 0 ? Number(body.MaximumStaticDraught) : null,
           });
         }
       } catch {
@@ -143,129 +284,99 @@ function pullAis(key: string, windowMs = 3500): Promise<void> {
   });
 }
 
-async function liveFromAis(key: string): Promise<LiveVesselCollection | null> {
+async function fromAisStream(key: string): Promise<{ fixes: Fix[]; statics: Map<number, Static> }> {
   const now = Date.now();
-  if (now >= backoffUntil && now - lastPull > 15_000) {
-    inflight ??= pullAis(key).finally(() => { inflight = null; });
-    await inflight;
+  if (now >= aisBackoffUntil && now - aisLastPull > 15_000) {
+    aisInflight ??= pullAisStream(key).finally(() => { aisInflight = null; });
+    await aisInflight;
   }
-  const cutoff = Date.now() - STALE_MS;
-  const recs = [...positions.values()]
-    .filter((r) => r.t >= cutoff && r.sog >= 0.5 && r.sog < 60) // under way, drop "not available" (102.3)
-    .sort((a, b) => b.t - a.t)
-    .slice(0, MAX_FEATURES);
-  for (const [k, r] of positions) if (r.t < cutoff) positions.delete(k);
-  if (recs.length < MIN_LIVE_VESSELS) return null;
-  return {
-    type: "FeatureCollection",
-    features: recs.map((r) => {
-      const s = statics.get(r.id);
-      return {
-        type: "Feature",
-        geometry: { type: "Point", coordinates: [+r.lon.toFixed(5), +r.lat.toFixed(5)] },
-        properties: {
-          id: String(r.id),
-          name: s?.name || r.name || `MMSI ${r.id}`,
-          type: aisTypeLabel(s?.type),
-          sog: +r.sog.toFixed(1),
-          cog: Math.round(r.cog),
-          destination: s?.destination ?? null,
-          ts: r.t,
-        },
-      };
-    }),
-    meta: { source: "AISStream.io (live AIS)", live: true, generated: new Date().toISOString(), poll_after_s: POLL_AFTER_S },
-  };
+  const cutoff = Date.now() - FIX_MAX_AGE_MS;
+  for (const [k, f] of aisFixes) if (f.t < cutoff) aisFixes.delete(k);
+  return { fixes: [...aisFixes.values()], statics: aisStatics };
 }
 
-/* ------------------------------------------------------------------ simulated fallback */
+/* ------------------------------------------------------------------ merge */
 
-interface Fleet {
-  source: string;
-  lanes: { from: string; to: string; path: [number, number][]; cum: number[] }[];
-  vessels: { id: string; name: string; type: string; lane: number; phase: number; sog: number }[];
-}
-let fleet: Fleet | null = null;
-
-const R_KM = 6371.0088;
-const rad = (d: number) => (d * Math.PI) / 180;
-function km(a: [number, number], b: [number, number]) {
-  const dLat = rad(b[1] - a[1]), dLon = rad(b[0] - a[0]);
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a[1])) * Math.cos(rad(b[1])) * Math.sin(dLon / 2) ** 2;
-  return 2 * R_KM * Math.asin(Math.min(1, Math.sqrt(h)));
-}
-function bearing(a: [number, number], b: [number, number]) {
-  const y = Math.sin(rad(b[0] - a[0])) * Math.cos(rad(b[1]));
-  const x = Math.cos(rad(a[1])) * Math.sin(rad(b[1])) - Math.sin(rad(a[1])) * Math.cos(rad(b[1])) * Math.cos(rad(b[0] - a[0]));
-  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
-}
-
-function loadFleet(): Fleet {
-  if (fleet) return fleet;
-  const raw = JSON.parse(readFileSync(path.join(process.cwd(), "data", "live-fallback.json"), "utf8"));
-  for (const l of raw.lanes) {
-    l.cum = [0];
-    for (let i = 1; i < l.path.length; i++) l.cum.push(l.cum[i - 1] + km(l.path[i - 1], l.path[i]));
-  }
-  fleet = raw as Fleet;
-  return fleet;
-}
-
-const EPOCH = Date.UTC(2026, 0, 1);
-
-function simulated(note?: string): LiveVesselCollection {
-  const f = loadFleet();
-  const now = Date.now();
-  const hours = (now - EPOCH) / 3_600_000;
-  const features: LiveVesselCollection["features"] = [];
-  for (const v of f.vessels) {
-    const lane = f.lanes[v.lane];
-    const L = lane.cum[lane.cum.length - 1];
-    if (!L) continue;
-    // ping-pong along the lane: out to the destination, then back
-    let s = (v.phase * 2 * L + v.sog * 1.852 * hours) % (2 * L);
-    const outbound = s <= L;
-    if (!outbound) s = 2 * L - s;
-    let i = 1;
-    while (i < lane.cum.length - 1 && lane.cum[i] < s) i++;
-    const a = lane.path[i - 1], b = lane.path[i];
-    const seg = lane.cum[i] - lane.cum[i - 1] || 1;
-    const t = Math.min(1, Math.max(0, (s - lane.cum[i - 1]) / seg));
-    let lon = a[0] + (b[0] - a[0]) * t;
-    const lat = a[1] + (b[1] - a[1]) * t;
-    lon = ((((lon + 180) % 360) + 360) % 360) - 180;
-    const dir = bearing(a, b);
-    features.push({
-      type: "Feature",
-      geometry: { type: "Point", coordinates: [+lon.toFixed(5), +lat.toFixed(5)] },
-      properties: {
-        id: v.id,
-        name: v.name,
-        type: v.type,
-        sog: v.sog,
-        cog: Math.round(outbound ? dir : (dir + 180) % 360),
-        destination: outbound ? lane.to : lane.from,
-        ts: now,
-      },
-    });
-  }
-  return {
-    type: "FeatureCollection",
-    features,
-    meta: { source: f.source, live: false, generated: new Date(now).toISOString(), poll_after_s: POLL_AFTER_S, note },
-  };
-}
-
-/* ------------------------------------------------------------------ entry point */
+let lastGood: LiveVesselCollection | null = null;
 
 export async function getLiveVessels(): Promise<LiveVesselCollection> {
   const key = process.env.AISSTREAM_API_KEY;
-  if (!key) return simulated("AISSTREAM_API_KEY not set");
-  try {
-    const live = await liveFromAis(key);
-    if (live) return live;
-    return simulated(lastError ? `live AIS unavailable: ${lastError}` : "live AIS returned too few vessels");
-  } catch (e) {
-    return simulated(`live AIS failed: ${(e as Error).message}`);
+  const [dt, ais] = await Promise.allSettled([
+    fromDigitraffic(),
+    key ? fromAisStream(key) : Promise.reject(new Error("AISSTREAM_API_KEY not set")),
+  ]);
+
+  const statics = new Map<number, Static>();
+  const best = new Map<number, Fix>();
+  const take = (r: PromiseSettledResult<{ fixes: Fix[]; statics: Map<number, Static> }>) => {
+    if (r.status !== "fulfilled") return;
+    for (const [k, s] of r.value.statics) statics.set(k, { ...statics.get(k), ...Object.fromEntries(Object.entries(s).filter(([, v]) => v != null)) });
+    for (const f of r.value.fixes) {
+      const cur = best.get(f.mmsi);
+      if (!cur || f.t > cur.t) best.set(f.mmsi, f);
+    }
+  };
+  take(dt);
+  take(ais);
+
+  const cutoff = Date.now() - FIX_MAX_AGE_MS;
+  const fixes = [...best.values()]
+    .filter((f) => f.t >= cutoff && underWay(f.sog, f.nav))
+    .sort((a, b) => b.t - a.t)
+    .slice(0, MAX_FEATURES);
+
+  const count = (src: string) => fixes.filter((f) => f.source === src).length;
+  const sources: LiveVesselCollection["meta"]["sources"] = [
+    {
+      name: "AISStream.io",
+      coverage: "global (service ends 2026-12-31)",
+      vessels: count("AISStream"),
+      ok: ais.status === "fulfilled" && !aisError,
+      note: ais.status === "rejected" ? (ais.reason as Error).message : aisError ?? undefined,
+    },
+    {
+      name: "Digitraffic Marine (Fintraffic)",
+      coverage: "Baltic Sea / Gulf of Finland",
+      vessels: count("Digitraffic"),
+      ok: dt.status === "fulfilled",
+      note: dt.status === "rejected" ? (dt.reason as Error).message : undefined,
+    },
+  ];
+  const anyOk = sources.some((s) => s.ok);
+
+  if (!anyOk && lastGood) {
+    return { ...lastGood, meta: { ...lastGood.meta, live: false, stale: true, sources, generated: new Date().toISOString() } };
   }
+
+  const out: LiveVesselCollection = {
+    type: "FeatureCollection",
+    features: fixes.map((f) => {
+      const s = statics.get(f.mmsi) ?? {};
+      const flag = flagFromMmsi(f.mmsi);
+      return {
+        type: "Feature",
+        geometry: { type: "Point", coordinates: [+f.lon.toFixed(5), +f.lat.toFixed(5)] },
+        properties: {
+          id: String(f.mmsi),
+          name: s.name || f.name || `MMSI ${f.mmsi}`,
+          flag: flag?.country ?? null,
+          flag_iso2: flag?.iso2 ?? null,
+          type: shipTypeLabel(s.type),
+          status: f.nav != null && NAV_STATUS[f.nav] ? NAV_STATUS[f.nav] : null,
+          sog: +f.sog.toFixed(1),
+          cog: Math.round(f.cog),
+          destination: s.destination ?? null,
+          imo: s.imo ?? null,
+          callsign: s.callsign ?? null,
+          length_m: s.length_m ?? null,
+          draught_m: s.draught_m ?? null,
+          source: f.source,
+          ts: f.t,
+        },
+      };
+    }),
+    meta: { live: anyOk, stale: false, generated: new Date().toISOString(), poll_after_s: POLL_AFTER_S, sources },
+  };
+  if (anyOk && out.features.length) lastGood = out;
+  return out;
 }

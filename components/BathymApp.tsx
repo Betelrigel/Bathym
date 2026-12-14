@@ -1,12 +1,13 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ChokeAnalysis, type ChokeList, type DensityData, type GapsOk, type RouteOk, type VesselsData, type BathyCells } from "@/lib/api";
 import type { MapViewHandle } from "./MapView";
 import { ChokePanel, GapsPanel, RoutesPanel } from "./panels";
 import { TABS, type Tab, type View } from "./theme";
-import { LiveBadge, useLiveOverview } from "./LiveOverview";
+import { useLiveOverview } from "./LiveOverview";
+import { HazardsPanel, useOceanHazards } from "./OceanHazards";
 
 const MapView = dynamic(() => import("./MapView"), { ssr: false });
 
@@ -64,7 +65,18 @@ export default function BathymApp() {
     [selectCorridor],
   );
 
-  const live = useLiveOverview(tab === "live-overview");
+  // entry view: live ocean hazards worldwide, with real AIS ships overlaid where a free feed exists
+  const home = tab === "live-overview";
+  const hazards = useOceanHazards(home);
+  const live = useLiveOverview(home);
+  const overlayLayers = useMemo(() => [...hazards.layers, ...live.layers], [hazards.layers, live.layers]);
+  const overlayTooltip = useCallback(
+    (info: Parameters<typeof live.tooltip>[0]) => hazards.tooltip(info) ?? live.tooltip(info),
+    [hazards, live],
+  );
+  const shipSummary = live.count
+    ? { count: live.count, source: live.meta?.sources.filter((s) => s.vessels > 0).map((s) => s.coverage).join(", ") || "AIS" }
+    : null;
 
   const goHome = () => {
     setTab("live-overview");
@@ -94,17 +106,28 @@ export default function BathymApp() {
         selectedCorridor={selectedCorridor}
         simulation={simulation}
         onPick={onPick}
-        extraLayers={live.layers}
-        extraTooltip={live.tooltip}
+        extraLayers={overlayLayers}
+        extraTooltip={overlayTooltip}
       />
 
-      {tab === "live-overview" && <LiveBadge state={live} />}
+      {home && (
+        <HazardsPanel
+          state={hazards}
+          ships={shipSummary}
+          // shift the camera west so the target lands to the right of the ~340 px panel
+          onFly={(lon, lat, zoom) => mapRef.current?.flyTo(lon - 170 / ((512 * 2 ** zoom) / 360), lat, zoom)}
+          onAnalyze={(id) => {
+            switchTab("chokepoints");
+            selectCorridor(id);
+          }}
+        />
+      )}
 
       {/* floating top navigation */}
       <nav className="glass pointer-events-auto absolute left-1/2 top-4 z-20 flex w-max -translate-x-1/2 items-center gap-1 rounded-full p-1 pl-4 shadow-2xl shadow-black/40">
         <button
           onClick={goHome}
-          aria-label="Bathym: live vessel overview"
+          aria-label="Bathym: live ocean hazards"
           aria-current={tab === "live-overview" ? "page" : undefined}
           className="mr-2 flex items-center gap-2 rounded-full text-sm font-semibold tracking-wide transition-opacity hover:opacity-80"
         >
@@ -143,7 +166,7 @@ export default function BathymApp() {
         )}
       </nav>
 
-      {/* collapsible right drawer (tabs only; the live overview stays chrome-free) */}
+      {/* collapsible right drawer (tabs only; the entry view has its own hazards panel) */}
       {tab !== "live-overview" && (
       <aside
         className={`glass scroll-thin absolute bottom-4 right-4 top-20 z-10 w-[380px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-2xl shadow-2xl shadow-black/50 transition-transform duration-300 ${

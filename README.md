@@ -1,6 +1,6 @@
 # Bathym
 
-Minimalist maritime intelligence on a dark ocean canvas: **safe routes**, **bathymetry gaps** and **choke-point analysis**. The same capabilities are available in the browser and to AI agents over **MCP**. Hosting and tooling cost $0.
+Minimalist maritime intelligence on a dark ocean canvas: **live ocean hazards**, **safe routes**, **bathymetry gaps** and **choke-point analysis**. The same capabilities are available in the browser and to AI agents over **MCP**. Hosting and tooling cost $0.
 
 ```
 Browser UI ──► /api/tools/[tool] ─┐
@@ -16,6 +16,7 @@ AI clients ──► /api/mcp (MCP) ────┘             ▲
 | `app/api/mcp/route.ts` | Stateless Streamable-HTTP MCP server (`mcp-handler`) |
 | `app/api/tools/[tool]/route.ts` | JSON bridge the UI calls; it uses the same functions as MCP |
 | `lib/maritime-tools.ts` | Shared domain logic: routing (Dijkstra), gap analysis, choke-point analysis |
+| `lib/ocean-hazards.ts`, `app/api/hazards/route.ts` | Live hazards aggregator (GDACS, Open-Meteo, NOAA NDBC) behind the entry view |
 | `scripts/preprocess.py` | Builds `data/*.json` from free sources |
 | `scripts/ais_snapshot.py` | Optional 10-minute AISStream.io sample |
 | `.github/workflows/refresh-data.yml` | Weekly data refresh; commits `data/`, which makes Vercel redeploy |
@@ -51,18 +52,31 @@ For stdio-only clients, use `npx -y mcp-remote https://<your-app>.vercel.app/api
 | `get_bathymetry_gaps` | `min_lon`, `min_lat`, `max_lon`, `max_lat` (min_lon > max_lon crosses the antimeridian), `gap_threshold`, `max_polygons` | % unmapped, gap polygons, depth stats, roughness and terrain class, survey status, areas of interest (MH370) |
 | `analyze_choke_point` | `corridor_id`: `malacca`, `hormuz`, `bab_el_mandeb`, `suez`, `panama`, `turkish_straits`, `gibraltar`, `dover` (names also accepted) | Vulnerability score and its components, lane centrality, live transits vs a year ago, commodities, exposed economies, detours, closure simulation |
 | `list_choke_points`, `search_ports` | — / `query` | Discovery helpers |
+| `get_ocean_hazards` | `include_buoys` (default false) | Active tropical cyclones (with forecast track and ports in the wind field), each choke point's live status and sea state, data sources |
 
 ## Deploy (Vercel free tier)
 
 1. Push to GitHub and import the repo in Vercel. No environment variables are needed.
 2. Optional: add an `AISSTREAM_API_KEY` repository secret (free at aisstream.io) so the weekly workflow records a real AIS snapshot instead of simulated vessels.
 
-## Live Vessel Overview (entry view)
+## Live Ocean Hazards (entry view)
 
-Bathym opens on a live overview of vessels under way, drawn as arrows oriented by course over ground. Clicking the logo returns to it. The browser polls `GET /api/vessels/live` (GeoJSON, CDN-cached for 20 s) every 25 s and dead-reckons each ship forward from its speed and course in between.
+Bathym opens on what is happening on the oceans right now that matters to shipping. Clicking the logo returns here. Everything shown is real and refreshed automatically; nothing is simulated.
 
-- **Live AIS:** set `AISSTREAM_API_KEY` as a Vercel environment variable. Each uncached request samples the AISStream.io WebSocket for about 3.5 s and merges reports into a warm cache.
-- **Fallback:** with no key, an AISStream error or rate limit, or too few reports, the endpoint serves a simulated fleet from `data/live-fallback.json`, advanced along real sea lanes by wall-clock time. The badge says "Simulated". Rebuild the fleet with `python scripts/build_live_fallback.py`.
+| Layer | Source | Refresh | Shown as |
+| --- | --- | --- | --- |
+| Active tropical cyclones | [GDACS](https://www.gdacs.org/) (European Commission JRC / UN OCHA): RSS index plus per-storm geometry | ~15 min | Wind swaths (≥60 / 90 / 120 km/h), forecast uncertainty cone, observed and forecast track, current position, and ports inside the forecast gale-force wind field |
+| Sea state at each choke point | [Open-Meteo](https://open-meteo.com/) marine and weather APIs (model data, CC BY 4.0, free for non-commercial use) | 15 min model steps, cached 20 min | Waves, wind and gusts, visibility, current, sea temperature |
+| Measured observations | [NOAA NDBC](https://www.ndbc.noaa.gov/) latest observations (public domain) | Hourly; stations older than 3 h are dropped | Buoys coloured by measured wave height; wind, pressure and temperatures on hover |
+| Ships | Digitraffic (Baltic, CC BY 4.0), plus AISStream for existing key holders until it shuts down on 2026-12-31 | 25 s | Real AIS ships under way, where a free feed exists |
+
+Each choke point gets a status (**Calm / Watch / Rough / Severe**), always shown with a glyph and a label. The status rises with waves (≥2.5 / 4 / 6 m), wind (≥40 / 62 / 89 km/h, with gusts counted at 80%), visibility (<4 / <1 km), and how close a storm is: forecast track within 1,000 / 300 km, or the strait inside the forecast gale-force wind field. The panel lists active storms and every choke point with its waves and wind. Click a row to fly there, or → to open its full analysis in the Choke Points tab.
+
+The browser polls `GET /api/hazards` every 10 minutes (CDN-cached for 5 min). GDACS geometry downloads are slow, so a storm can first appear as a position only. The server then asks the browser to re-poll after 60 s. Each source fails independently: a source that fails keeps its last good data and is named as unavailable in the panel. AI agents get the same data through the `get_ocean_hazards` MCP tool.
+
+### Ships on the map
+
+Real AIS ships are overlaid where a free feed exists. Hover a ship for its name, flag state (from the MMSI's Maritime Identification Digits, [lib/mid.ts](lib/mid.ts)), type, status, speed, course, destination, dimensions, IMO number, call sign and fix age. The browser polls `GET /api/vessels/live` every 25 s and dead-reckons each ship between polls. Free global live AIS no longer exists: AISStream stopped issuing keys and shuts down on 2026-12-31. In practice, coverage is the Baltic via Digitraffic. If you already have an AISStream key, set `AISSTREAM_API_KEY` in Vercel or `.env.local` to add global ships until the shutdown.
 
 ## Data and methods: what is real and what is modelled
 

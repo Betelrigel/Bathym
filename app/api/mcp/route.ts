@@ -13,6 +13,7 @@ import {
   listChokePoints,
   searchPorts,
 } from "@/lib/maritime-tools";
+import { getOceanHazards } from "@/lib/ocean-hazards";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -139,6 +140,32 @@ const handler = createMcpHandler(
         inputSchema: z.object({ query: z.string().min(2), limit: z.number().int().min(1).max(25).default(8) }),
       },
       async ({ query, limit }) => result({ ports: searchPorts(query, limit) }),
+    );
+
+    server.registerTool(
+      "get_ocean_hazards",
+      {
+        title: "Live ocean hazards",
+        description:
+          "Current hazards to shipping: active tropical cyclones (GDACS) with ports in their forecast wind field, " +
+          "and the status of each choke point (calm/watch/rough/severe) from Open-Meteo waves, wind and visibility plus storm proximity. " +
+          "Set include_buoys for the latest measured NOAA buoy observations.",
+        inputSchema: z.object({ include_buoys: z.boolean().default(false) }),
+      },
+      async ({ include_buoys }) => {
+        try {
+          const h = await getOceanHazards();
+          const storms = h.storms.map(({ swaths, cone, track, ...s }) => ({
+            ...s,
+            forecast_track: track.filter((t) => t.forecast).flatMap((t) => t.path),
+            has_wind_swaths: swaths.length > 0,
+            has_cone: cone != null,
+          }));
+          return result({ generated: h.generated, storms, chokepoints: h.chokepoints, ...(include_buoys ? { buoys: h.buoys } : { buoy_count: h.buoys.length }), sources: h.sources });
+        } catch (e) {
+          return failure(e);
+        }
+      },
     );
   },
   { serverInfo: { name: "bathym", version: "0.1.0" } },
