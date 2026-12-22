@@ -4,7 +4,8 @@ import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ChokeAnalysis, type ChokeList, type DensityData, type GapsOk, type RouteOk, type VesselsData, type BathyCells } from "@/lib/api";
 import type { MapViewHandle } from "./MapView";
-import { ChokePanel, GapsPanel, RoutesPanel } from "./panels";
+import { GapsPanel, RoutesPanel } from "./panels";
+import { ChokeLegend, ChokePanel } from "./ChokeStory";
 import { TABS, type Tab, type View } from "./theme";
 import { useLiveOverview } from "./LiveOverview";
 import { HazardsPanel, useOceanHazards } from "./OceanHazards";
@@ -122,6 +123,8 @@ export default function BathymApp() {
           }}
         />
       )}
+
+      {tab === "chokepoints" && <ChokeLegend jammed={!!simulation} hasDetour={!!simulation?.detour} />}
 
       {/* floating top navigation */}
       <nav className="glass pointer-events-auto absolute left-1/2 top-4 z-20 flex w-max -translate-x-1/2 items-center gap-1 rounded-full p-1 pl-4 shadow-2xl shadow-black/40">

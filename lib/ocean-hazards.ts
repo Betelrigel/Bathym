@@ -4,12 +4,15 @@
  * Three free, keyless, global feeds, fetched server-side and cached in memory:
  *  - GDACS (EC JRC / UN OCHA): active tropical cyclones with track, forecast cone and wind swaths.
  *  - Open-Meteo marine + weather APIs: current waves, wind, visibility and currents at each choke point (model data).
- *  - NOAA NDBC: latest measured observations from moored buoys and C-MAN stations.
+ *  - NOAA OSMC (WMO GTS reports): measured observations from moored and drifting buoys, ships and coastal stations
+ *    worldwide, merged with NOAA NDBC, which adds detail (gusts, wave period) for the stations it runs.
  * Each choke point gets a status (calm / watch / rough / severe) from those inputs and its distance to any storm's
  * forecast track. Every source degrades independently: a failure keeps the last good result, flagged stale.
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { unstable_cache } from "next/cache";
+import { after } from "next/server";
 
 type LngLat = [number, number];
 type Ring = LngLat[];
@@ -54,8 +57,13 @@ export interface ChokeStatus {
   transits: { avg_30d: number; yoy_pct: number | null; latest_date: string } | null;
 }
 
+/** One observing platform's latest report: a moored or drifting buoy, ship or coastal station. */
 export interface Buoy {
   id: string;
+  /** e.g. "Moored buoy", "Drifting buoy", "Ship", "Coastal station" */
+  type: string;
+  country: string | null;
+  source: "NDBC" | "OSMC";
   lon: number;
   lat: number;
   t: number;
@@ -253,18 +261,37 @@ interface StormGeometry {
   cone: Ring | null;
   radii: Ring[];
 }
-/** Geometry downloads are slow (10-20 s, ~0.5 MB each), so they are cached per episode and never block a response for long. */
+/**
+ * Geometry downloads are slow (10-40 s, ~0.5 MB each), so they never block a response for long, and are cached twice:
+ * in memory, and in Next's data cache, which serverless instances share (on Vercel, memory alone is per instance).
+ * Failures throw, so they are never stored in the shared cache.
+ */
+const downloadGeometry = unstable_cache(
+  async (eventid: string, episodeid: string, year: number) => {
+    const geo = await getJson<{ features: GdacsFeature[] }>(
+      `https://www.gdacs.org/gdacsapi/api/polygons/getgeometry?eventtype=TC&eventid=${eventid}&episodeid=${episodeid}`,
+      40_000,
+    );
+    return parseGeometry(geo.features, year);
+  },
+  ["gdacs-geometry-v1"],
+  { revalidate: 6 * 3600 },
+);
+/** Serverless hosts may freeze the function once it has responded; after() keeps it alive until the download is done. */
+function finishInBackground(work: Promise<unknown>) {
+  try {
+    after(() => work.then(() => undefined, () => undefined));
+  } catch {
+    // outside a request (e.g. a script): the process stays up by itself
+  }
+}
 const geometryCache = new Map<string, { at: number; promise: Promise<StormGeometry | null>; value?: StormGeometry | null }>();
 function stormGeometry(eventid: string, episodeid: string, year: number) {
   const key = `${eventid}/${episodeid}`;
   const hit = geometryCache.get(key);
-  if (hit && (hit.value !== null || Date.now() - hit.at < 5 * 60_000)) return hit;
+  if (hit && (hit.value !== null || Date.now() - hit.at < 90_000)) return hit;
   const entry: { at: number; promise: Promise<StormGeometry | null>; value?: StormGeometry | null } = { at: Date.now(), promise: Promise.resolve(null) };
-  entry.promise = getJson<{ features: GdacsFeature[] }>(
-    `https://www.gdacs.org/gdacsapi/api/polygons/getgeometry?eventtype=TC&eventid=${eventid}&episodeid=${episodeid}`,
-    40_000,
-  )
-    .then((geo) => parseGeometry(geo.features, year))
+  entry.promise = downloadGeometry(eventid, episodeid, year)
     .catch(() => null)
     .then((v) => (entry.value = v));
   geometryCache.set(key, entry);
@@ -299,19 +326,24 @@ function parseGeometry(features: GdacsFeature[], year: number): StormGeometry {
   return g0;
 }
 
-let geometryPending = false;
+/** pending: still downloading; failed: the last attempt failed and will be retried; ready: every storm has its shape */
+let geometry: "ready" | "pending" | "failed" = "ready";
+const GEOMETRY_RETRY = { pending: 25_000, failed: 2 * 60_000 };
 async function loadStorms(): Promise<Storm[]> {
   const r = await fetch("https://www.gdacs.org/xml/rss.xml", { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(20_000), cache: "no-store" });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   // "current" in GDACS can linger for days after the last advisory; require an advisory in the last 36 h
   const events = parseRss(await r.text()).filter((e) => e.iscurrent && Number.isFinite(e.todate) && Date.now() - e.todate < 36 * 3_600_000);
-  geometryPending = false;
-  return Promise.all(
+  let pending = false, failed = false;
+  const storms = await Promise.all(
     events.map(async (e): Promise<Storm> => {
       const geo = stormGeometry(e.eventid, e.episodeid, new Date(e.todate).getUTCFullYear());
       // wait briefly for the geometry; if it is still downloading, ship the position now and the rest next poll
       const g = geo.value !== undefined ? geo.value : await Promise.race([geo.promise, new Promise<undefined>((res) => setTimeout(res, 8_000))]);
-      if (g === undefined) geometryPending = true;
+      if (g === undefined) {
+        pending = true;
+        finishInBackground(geo.promise);
+      } else if (g === null) failed = true;
       const radii = g?.radii ?? [];
       const boxes = radii.map(bbox);
       const hit = ports().filter(({ p: pt }) =>
@@ -336,6 +368,8 @@ async function loadStorms(): Promise<Storm[]> {
       return storm;
     }),
   );
+  geometry = pending ? "pending" : failed ? "failed" : "ready";
+  return storms;
 }
 
 // ---------- Open-Meteo sea state at choke points ----------
@@ -384,8 +418,78 @@ async function loadSeaState(): Promise<Record<string, SeaState>> {
   return out;
 }
 
-// ---------- NOAA NDBC latest observations ----------
+// ---------- NOAA OSMC: global GTS marine observations ----------
+function platformLabel(t: string) {
+  const u = t.toUpperCase();
+  if (u.includes("TROPICAL MOORED")) return "Tropical moored buoy";
+  if (u.includes("MOORED")) return "Moored buoy";
+  if (u.includes("DRIFTING")) return "Drifting buoy";
+  if (u.includes("SHIP")) return "Ship";
+  if (u.includes("SHORE") || u.includes("C-MAN") || u.includes("TIDE")) return "Coastal station";
+  return t ? t.charAt(0) + t.slice(1).toLowerCase() : "Platform";
+}
+async function loadOsmc(): Promise<Buoy[]> {
+  // 6 h: many moored buoys outside the US (e.g. India's) report only every 3-6 h
+  const since = new Date(Date.now() - 6 * 3_600_000).toISOString().slice(0, 19) + "Z";
+  const vars = "platform_code,platform_type,country,time,latitude,longitude,sst,atmp,slp,windspd,winddir,wvht";
+  // ERDDAP constraints must be percent-encoded (& >= ...)
+  const url = `https://osmc.noaa.gov/erddap/tabledap/OSMC_flattened.csv?${vars}${encodeURIComponent(`&time>=${since}`)}`;
+  const r = await fetch(url, { headers: { "User-Agent": UA }, signal: AbortSignal.timeout(20_000), cache: "no-store" });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const lines = (await r.text()).split("\n").slice(2); // header + units
+  const n = (s: string | undefined) => (s == null || s === "" || s === "NaN" ? null : Number.isFinite(+s) ? +s : null);
+  const latest = new Map<string, Buoy>();
+  for (const line of lines) {
+    if (!line) continue;
+    const c = line.split(",");
+    if (c.length < 12) continue;
+    const [code, ptype, country, time] = c;
+    if (!code || /PROFILING|GLIDER/i.test(ptype)) continue; // sub-surface instruments
+    const lat = n(c[4]), lon = n(c[5]);
+    const t = Date.parse(time);
+    if (lat == null || lon == null || !Number.isFinite(t)) continue;
+    const prev = latest.get(code);
+    if (prev && prev.t >= t) continue;
+    const wspd = n(c[9]);
+    latest.set(code, {
+      id: code,
+      type: platformLabel(ptype),
+      country: !country || /^unknown$/i.test(country) ? null : country.toLowerCase().replace(/\b[a-z]/g, (ch) => ch.toUpperCase()),
+      source: "OSMC",
+      lon,
+      lat,
+      t,
+      wind_dir: n(c[10]),
+      wind_kn: wspd == null ? null : Math.round(wspd * 1.94384 * 10) / 10,
+      gust_kn: null,
+      wave_m: n(c[11]),
+      wave_period_s: null,
+      pressure_hpa: n(c[8]),
+      air_c: n(c[7]),
+      water_c: n(c[6]),
+    });
+  }
+  return [...latest.values()].filter((b) => b.wave_m != null || b.wind_kn != null || b.pressure_hpa != null);
+}
+
+/** OSMC for worldwide coverage; NDBC's own reports win for its stations (they carry gusts and wave period). */
 async function loadBuoys(): Promise<Buoy[]> {
+  const [osmc, ndbc] = await Promise.allSettled([loadOsmc(), loadNdbc()]);
+  if (osmc.status === "rejected" && ndbc.status === "rejected") throw osmc.reason;
+  const merged = new Map<string, Buoy>();
+  if (osmc.status === "fulfilled") for (const b of osmc.value) merged.set(b.id, b);
+  if (ndbc.status === "fulfilled")
+    for (const b of ndbc.value) {
+      const o = merged.get(b.id);
+      merged.set(b.id, o ? { ...b, type: o.type, country: o.country } : b);
+    }
+  buoyNote = osmc.status === "rejected" ? "global feed (OSMC) unavailable: NDBC stations only" : ndbc.status === "rejected" ? "NDBC detail unavailable" : undefined;
+  return [...merged.values()];
+}
+let buoyNote: string | undefined;
+
+// ---------- NOAA NDBC latest observations ----------
+async function loadNdbc(): Promise<Buoy[]> {
   const r = await fetch("https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt", {
     headers: { "User-Agent": UA },
     signal: AbortSignal.timeout(15_000),
@@ -408,6 +512,9 @@ async function loadBuoys(): Promise<Buoy[]> {
     const wspd = n(c[9]), gst = n(c[10]);
     const b: Buoy = {
       id: c[0],
+      type: "Station",
+      country: null,
+      source: "NDBC",
       lon,
       lat,
       t,
@@ -474,9 +581,9 @@ let inflight: Promise<OceanHazards> | null = null;
 export async function getOceanHazards(): Promise<OceanHazards> {
   if (inflight) return inflight;
   inflight = (async () => {
-    // re-check storms within a minute while a geometry download is still in flight
-    if (geometryPending && S.storms.value) S.storms.at = Math.min(S.storms.at, Date.now() - STORM_TTL + 60_000);
-    await Promise.all([refresh(S.storms, STORM_TTL, loadStorms), refresh(S.sea, SEA_TTL, loadSeaState), refresh(S.buoys, BUOY_TTL, loadBuoys)]);
+    // look again soon while a storm's shape is missing
+    const stormTtl = geometry === "ready" ? STORM_TTL : GEOMETRY_RETRY[geometry];
+    await Promise.all([refresh(S.storms, stormTtl, loadStorms), refresh(S.sea, SEA_TTL, loadSeaState), refresh(S.buoys, BUOY_TTL, loadBuoys)]);
     const storms = S.storms.value ?? [];
     const sea = S.sea.value ?? {};
     const chokepoints: ChokeStatus[] = corridors().map((c) => {
@@ -518,7 +625,7 @@ export async function getOceanHazards(): Promise<OceanHazards> {
     });
     const out: OceanHazards = {
       generated: new Date().toISOString(),
-      poll_after_s: geometryPending ? 60 : 600,
+      poll_after_s: { pending: 30, failed: 120, ready: 600 }[geometry],
       storms: storms.map((s) => {
         const { _radii, ...rest } = s as Storm & { _radii?: Ring[] };
         void _radii;
@@ -529,7 +636,7 @@ export async function getOceanHazards(): Promise<OceanHazards> {
       sources: [
         src(S.storms, "GDACS tropical cyclones", "GDACS (European Commission JRC / UN OCHA)", "https://www.gdacs.org/"),
         src(S.sea, "Open-Meteo marine & weather (model)", "Weather data by Open-Meteo.com (CC BY 4.0)", "https://open-meteo.com/"),
-        src(S.buoys, "NOAA NDBC buoys (measured)", "NOAA National Data Buoy Center", "https://www.ndbc.noaa.gov/"),
+        { ...src(S.buoys, "NOAA OSMC + NDBC stations (measured)", "NOAA OSMC (WMO GTS) & National Data Buoy Center", "https://osmc.noaa.gov/"), ...(S.buoys.ok && buoyNote ? { note: buoyNote } : {}) },
       ],
     };
     lastOut = out;

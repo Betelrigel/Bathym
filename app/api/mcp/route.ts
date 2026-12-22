@@ -16,7 +16,7 @@ import {
 import { getOceanHazards } from "@/lib/ocean-hazards";
 
 export const runtime = "nodejs";
-export const maxDuration = 30;
+export const maxDuration = 60;
 
 function result(data: unknown) {
   return {
@@ -149,7 +149,7 @@ const handler = createMcpHandler(
         description:
           "Current hazards to shipping: active tropical cyclones (GDACS) with ports in their forecast wind field, " +
           "and the status of each choke point (calm/watch/rough/severe) from Open-Meteo waves, wind and visibility plus storm proximity. " +
-          "Set include_buoys for the latest measured NOAA buoy observations.",
+          "Set include_buoys for the latest measured observations from buoys, ships and coastal stations worldwide (NOAA OSMC + NDBC).",
         inputSchema: z.object({ include_buoys: z.boolean().default(false) }),
       },
       async ({ include_buoys }) => {

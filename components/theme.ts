@@ -34,7 +34,6 @@ export const TIER_RGB: Record<Tier, [number, number, number]> = {
   warning: [251, 179, 21],
   good: [10, 172, 35],
 };
-export const TIER_LABEL: Record<Tier, string> = { critical: "Critical", serious: "High", warning: "Elevated", good: "Moderate" };
 
 export function vulnTier(score: number): Tier {
   return score >= 65 ? "critical" : score >= 50 ? "serious" : score >= 35 ? "warning" : "good";

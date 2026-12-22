@@ -1,8 +1,8 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { api, type ChokeAnalysis, type ChokeList, type GapsOk, type PortHit, type RouteOk, type VesselsData } from "@/lib/api";
-import { TIER_HEX, TIER_LABEL, VESSEL_COLORS, vesselClass, vulnTier, type VesselClass } from "./theme";
+import { api, type GapsOk, type PortHit, type RouteOk, type VesselsData } from "@/lib/api";
+import { VESSEL_COLORS, vesselClass, type VesselClass } from "./theme";
 
 /* ================================================================== atoms */
 
@@ -27,7 +27,7 @@ function Stat({ label, value, unit }: { label: string; value: React.ReactNode; u
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+export function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="mt-5">
       <h3 className="mb-2 text-[11px] font-medium uppercase tracking-wider text-ink-3">{title}</h3>
@@ -40,19 +40,7 @@ function Note({ children }: { children: React.ReactNode }) {
   return <p className="mt-4 text-[11px] leading-relaxed text-ink-3">{children}</p>;
 }
 
-function TierBadge({ score }: { score: number }) {
-  const t = vulnTier(score);
-  return (
-    <span className="inline-flex items-center gap-1.5 rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] text-ink">
-      <svg width="8" height="8" aria-hidden>
-        <circle cx="4" cy="4" r="4" fill={TIER_HEX[t]} />
-      </svg>
-      {TIER_LABEL[t]}
-    </span>
-  );
-}
-
-function Button({ children, onClick, disabled, variant = "primary" }: { children: React.ReactNode; onClick?: () => void; disabled?: boolean; variant?: "primary" | "ghost" }) {
+export function Button({ children, onClick, disabled, variant = "primary" }: { children: React.ReactNode; onClick?: () => void; disabled?: boolean; variant?: "primary" | "ghost" }) {
   return (
     <button
       onClick={onClick}
@@ -83,7 +71,7 @@ function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: 
 }
 
 /** Single-series line with a hover crosshair + tooltip. */
-function Sparkline({ data, xLabel, yLabel, color = "#22d3ee", height = 64, formatX = (x: number | string) => String(x) }: {
+export function Sparkline({ data, xLabel, yLabel, color = "#22d3ee", height = 64, formatX = (x: number | string) => String(x) }: {
   data: [number | string, number][];
   xLabel: string;
   yLabel: string;
@@ -421,189 +409,6 @@ export function GapsPanel(p: {
         Relief: AWS Terrain Tiles (ETOPO1/GEBCO). Coverage: {g?.source ?? "see data/bathymetry-grid.json"}. Without a GEBCO TID grid
         the mapped fraction is a modelled proxy calibrated to Seabed 2030&apos;s ~26% global figure.
       </Note>
-    </div>
-  );
-}
-
-/* ================================================================== Choke Points */
-
-export function ChokePanel(p: {
-  corridors: ChokeList["corridors"];
-  selected: string | null;
-  analysis: ChokeAnalysis | null;
-  simulation: { baseline: RouteOk | null; detour: RouteOk | null; lane: string } | null;
-  onSelect: (id: string) => void;
-  onBack: () => void;
-  onSimulate: (s: { baseline: RouteOk | null; detour: RouteOk | null; lane: string } | null) => void;
-}) {
-  const [busy, setBusy] = useState(false);
-  const [simMsg, setSimMsg] = useState<string | null>(null);
-  const a = p.selected && p.analysis?.id === p.selected ? p.analysis : null;
-
-  useEffect(() => setSimMsg(null), [p.selected]);
-
-  if (!a) {
-    const sorted = [...p.corridors].sort((x, y) => y.vulnerability - x.vulnerability);
-    return (
-      <div>
-        <Header title="Choke Points">Critical maritime bottlenecks ranked by modelled vulnerability. Select one to analyse.</Header>
-        <ul className="space-y-1.5">
-          {sorted.map((c) => (
-            <li key={c.id}>
-              <button onClick={() => p.onSelect(c.id)} className="w-full rounded-xl bg-white/[0.03] p-3 text-left transition hover:bg-white/[0.07]">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-medium">{c.name}</span>
-                  <TierBadge score={c.vulnerability} />
-                </div>
-                <div className="mt-2 flex items-center gap-3">
-                  <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/[0.06]">
-                    <div className="h-full rounded-full" style={{ width: `${c.vulnerability}%`, background: TIER_HEX[vulnTier(c.vulnerability)] }} />
-                  </div>
-                  <span className="tabular w-7 text-right text-sm">{c.vulnerability}</span>
-                </div>
-                <div className="tabular mt-1.5 flex justify-between text-[11px] text-ink-3">
-                  <span>{c.lane_share_pct}% of modelled lanes</span>
-                  <span>
-                    {c.transits_30d != null ? `${c.transits_30d}/day` : "–"}
-                    {c.transits_change_pct != null && ` (${c.transits_change_pct > 0 ? "+" : ""}${c.transits_change_pct}% y/y)`}
-                  </span>
-                </div>
-              </button>
-            </li>
-          ))}
-        </ul>
-        <Note>Vulnerability blends lane centrality, detour penalty, lack of alternatives and live transit disruption (IMF PortWatch).</Note>
-      </div>
-    );
-  }
-
-  const simulate = async () => {
-    setBusy(true);
-    setSimMsg(null);
-    const top = a.closure_simulation.top_rerouted[0];
-    const lane = top?.lane ?? a.closure_simulation.unreachable_examples[0];
-    if (!lane) { setBusy(false); return; }
-    const [o, d] = lane.split(" - ");
-    try {
-      const [baseline, detour] = await Promise.all([
-        api.route({ origin: o, destination: d }),
-        api.route({ origin: o, destination: d, avoid_corridors: [a.id] }),
-      ]);
-      p.onSimulate({ baseline: baseline.ok ? baseline : null, detour: detour.ok ? detour : null, lane });
-      if (!detour.ok) setSimMsg(detour.message);
-    } catch (e) {
-      setSimMsg((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const lt = a.live_transits;
-  const comp = a.vulnerability.components;
-  return (
-    <div>
-      <button onClick={p.onBack} className="mb-3 text-sm text-ink-2 hover:text-ink">← All choke points</button>
-      <Header title={a.name}>{a.region} · narrowest ~{a.min_width_km} km</Header>
-
-      <div className="flex items-end justify-between">
-        <div>
-          <div className="text-[11px] uppercase tracking-wider text-ink-3">Vulnerability</div>
-          <div className="tabular text-4xl font-semibold">{a.vulnerability.score}<span className="text-base text-ink-3">/100</span></div>
-        </div>
-        <TierBadge score={a.vulnerability.score} />
-      </div>
-      <ul className="mt-3 space-y-1.5 text-[12px]">
-        {([
-          ["Lane centrality", comp.centrality],
-          ["Detour penalty", comp.detour_penalty],
-          ["No sea alternative", comp.no_alternative],
-          ["Live disruption", comp.live_disruption],
-        ] as [string, number][]).map(([k, v]) => (
-          <li key={k} className="flex items-center gap-3">
-            <span className="w-32 text-ink-2">{k}</span>
-            <div className="h-1.5 flex-1 rounded-full bg-white/[0.06]">
-              <div className="h-full rounded-full bg-[#338ced]" style={{ width: `${Math.max(2, v * 100)}%` }} />
-            </div>
-            <span className="tabular w-8 text-right">{v.toFixed(2)}</span>
-          </li>
-        ))}
-      </ul>
-
-      {lt && (
-        <Section title="Daily transits, last 90 days">
-          <div className="mb-2 flex items-baseline justify-between text-sm">
-            <span><span className="tabular text-xl font-semibold">{lt.avg_daily_30d}</span> <span className="text-ink-2">/day (30-day avg)</span></span>
-            {lt.change_vs_year_ago_pct != null && (
-              <span className={lt.change_vs_year_ago_pct < -20 ? "text-[#f18a59]" : "text-ink-2"}>
-                {lt.change_vs_year_ago_pct > 0 ? "+" : ""}{lt.change_vs_year_ago_pct}% y/y
-              </span>
-            )}
-          </div>
-          <Sparkline data={lt.series_90d} xLabel="date" yLabel="transits" color="#338ced" />
-          <p className="mt-2 text-[12px] text-ink-2">Status: {lt.status}. Year-ago 30-day avg {lt.avg_daily_30d_year_ago}/day. IMF PortWatch, to {lt.latest_date}.</p>
-        </Section>
-      )}
-
-      <Section title="Closure simulation">
-        <p className="text-[13px] leading-relaxed">{a.closure_simulation.headline}</p>
-        {a.closure_simulation.top_rerouted.length > 0 && (
-          <table className="tabular mt-2 w-full text-[12px]">
-            <thead>
-              <tr className="text-left text-ink-3"><th className="font-normal">Lane</th><th className="text-right font-normal">+days</th><th className="text-right font-normal">+nm</th></tr>
-            </thead>
-            <tbody>
-              {a.closure_simulation.top_rerouted.slice(0, 5).map((l) => (
-                <tr key={l.lane} className="border-t border-white/5">
-                  <td className="py-1 pr-2">{l.lane}</td>
-                  <td className="py-1 text-right">{l.extra_days}</td>
-                  <td className="py-1 text-right">{Math.round(l.extra_km / 1.852).toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {a.closure_simulation.unreachable_examples.length > 0 && (
-          <p className="mt-2 text-[12px] text-ink-2">Cut off: {a.closure_simulation.unreachable_examples.slice(0, 4).join("; ")}</p>
-        )}
-        <div className="mt-3">
-          <Button variant="ghost" onClick={simulate} disabled={busy}>{busy ? "Simulating…" : "Show detour on map"}</Button>
-        </div>
-        {p.simulation && (
-          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-ink-2">
-            <span>{p.simulation.lane}</span>
-            <span className="flex items-center gap-1.5"><i className="inline-block h-0.5 w-4 bg-[#93a1b3]" />Normal {p.simulation.baseline?.distance_nm.toLocaleString()} nm</span>
-            {p.simulation.detour && <span className="flex items-center gap-1.5"><i className="inline-block h-0.5 w-4 bg-[#e76624]" />Closed {p.simulation.detour.distance_nm.toLocaleString()} nm</span>}
-          </div>
-        )}
-        {simMsg && <p className="mt-2 text-[12px] text-[#f18a59]">{simMsg}</p>}
-      </Section>
-
-      <Section title="Detours">
-        <p className="text-[13px] text-ink-2">{a.detours.summary}</p>
-        {a.detours.modelled_detour_corridors.length > 0 && (
-          <p className="mt-1 text-[12px] text-ink-3">Modelled: {a.detours.modelled_detour_corridors.join(", ")}</p>
-        )}
-      </Section>
-
-      <Section title="Key commodities">
-        <ul className="space-y-2">
-          {a.commodities.map((c) => (
-            <li key={c.name} className="text-[13px]"><span className="font-medium">{c.name}</span> <span className="text-ink-2">— {c.note}</span></li>
-          ))}
-        </ul>
-      </Section>
-
-      <Section title="Most exposed economies (container port traffic)">
-        <ul className="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px]">
-          {a.exposed_economies.map((e) => (
-            <li key={e.iso3} className="tabular flex justify-between">
-              <span>{e.country ?? e.iso3}</span>
-              <span className="text-ink-3">{e.teu ? `${(e.teu / 1e6).toFixed(1)}M TEU` : "–"}</span>
-            </li>
-          ))}
-        </ul>
-      </Section>
-      <Note>{a.centrality.explanation} Commodity notes are indicative (EIA, UNCTAD). Sources: {a.sources.join("; ")}.</Note>
     </div>
   );
 }

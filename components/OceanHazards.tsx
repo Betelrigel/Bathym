@@ -323,9 +323,10 @@ function buoyTip(b: Buoy) {
     b.water_c != null || b.air_c != null ? `Water ${fmt(b.water_c, " °C", 1)} · air ${fmt(b.air_c, " °C", 1)}` : null,
   ].filter(Boolean) as string[];
   return (
-    `<div style="font-weight:600;font-size:13px">Station ${esc(b.id)}</div>` +
+    `<div style="font-weight:600;font-size:13px">${esc(`${b.type} ${b.id}`)}</div>` +
+    (b.country ? `<div style="${MUTED}">${esc(b.country)}</div>` : "") +
     rows.map((r) => `<div>${esc(r)}</div>`).join("") +
-    `<div style="${MUTED};font-size:11px;margin-top:4px">${esc(`NOAA NDBC · measured ${ago(b.t)}`)}</div>`
+    `<div style="${MUTED};font-size:11px;margin-top:4px">${esc(`${b.source === "NDBC" ? "NOAA NDBC" : "NOAA OSMC (WMO GTS)"} · measured ${ago(b.t)}`)}</div>`
   );
 }
 
@@ -450,7 +451,7 @@ export function HazardsPanel({
 
               <div className="space-y-1.5 border-t border-white/5 pt-3 text-ink-3">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span>Buoy waves</span>
+                  <span>Measured waves</span>
                   {WAVE_STEPS.map((s) => (
                     <span key={s.label} className="inline-flex items-center gap-1">
                       <span className="inline-block h-2 w-2 rounded-full" style={{ background: s.hex }} />
@@ -486,7 +487,7 @@ export function HazardsPanel({
                     ))}
                   </div>
                 )}
-                <div>{d.buoys.length} buoys reporting in the last 3 h</div>
+                <div>{d.buoys.length.toLocaleString()} buoys, ships and coastal stations reporting in the last 6 h</div>
               </div>
 
               <div className="text-[11px] leading-relaxed text-ink-3">
@@ -509,7 +510,7 @@ export function HazardsPanel({
                     </a>
                   </>
                 )}
-                . Choke-point sea state is model data; buoys are measurements.
+                . Choke-point sea state is model data; station dots are measurements.
               </div>
             </>
           )}

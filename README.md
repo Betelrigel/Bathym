@@ -16,7 +16,7 @@ AI clients ──► /api/mcp (MCP) ────┘             ▲
 | `app/api/mcp/route.ts` | Stateless Streamable-HTTP MCP server (`mcp-handler`) |
 | `app/api/tools/[tool]/route.ts` | JSON bridge the UI calls; it uses the same functions as MCP |
 | `lib/maritime-tools.ts` | Shared domain logic: routing (Dijkstra), gap analysis, choke-point analysis |
-| `lib/ocean-hazards.ts`, `app/api/hazards/route.ts` | Live hazards aggregator (GDACS, Open-Meteo, NOAA NDBC) behind the entry view |
+| `lib/ocean-hazards.ts`, `app/api/hazards/route.ts` | Live hazards aggregator (GDACS, Open-Meteo, NOAA OSMC + NDBC) behind the entry view |
 | `scripts/preprocess.py` | Builds `data/*.json` from free sources |
 | `scripts/ais_snapshot.py` | Optional 10-minute AISStream.io sample |
 | `.github/workflows/refresh-data.yml` | Weekly data refresh; commits `data/`, which makes Vercel redeploy |
@@ -67,12 +67,12 @@ Bathym opens on what is happening on the oceans right now that matters to shippi
 | --- | --- | --- | --- |
 | Active tropical cyclones | [GDACS](https://www.gdacs.org/) (European Commission JRC / UN OCHA): RSS index plus per-storm geometry | ~15 min | Wind swaths (≥60 / 90 / 120 km/h), forecast uncertainty cone, observed and forecast track, current position, and ports inside the forecast gale-force wind field |
 | Sea state at each choke point | [Open-Meteo](https://open-meteo.com/) marine and weather APIs (model data, CC BY 4.0, free for non-commercial use) | 15 min model steps, cached 20 min | Waves, wind and gusts, visibility, current, sea temperature |
-| Measured observations | [NOAA NDBC](https://www.ndbc.noaa.gov/) latest observations (public domain) | Hourly; stations older than 3 h are dropped | Buoys coloured by measured wave height; wind, pressure and temperatures on hover |
+| Measured observations | [NOAA OSMC](https://osmc.noaa.gov/) (WMO GTS reports from moored and drifting buoys, ships and coastal stations, worldwide), merged with [NOAA NDBC](https://www.ndbc.noaa.gov/) for gusts and wave period at its stations; public domain | Hourly to 6-hourly, cached 15 min; reports older than 6 h (3 h for NDBC) are dropped | Dots coloured by measured wave height (grey where only wind or pressure is reported); details on hover |
 | Ships | Digitraffic (Baltic, CC BY 4.0), plus AISStream for existing key holders until it shuts down on 2026-12-31 | 25 s | Real AIS ships under way, where a free feed exists |
 
 Each choke point gets a status (**Calm / Watch / Rough / Severe**), always shown with a glyph and a label. The status rises with waves (≥2.5 / 4 / 6 m), wind (≥40 / 62 / 89 km/h, with gusts counted at 80%), visibility (<4 / <1 km), and how close a storm is: forecast track within 1,000 / 300 km, or the strait inside the forecast gale-force wind field. The panel lists active storms and every choke point with its waves and wind. Click a row to fly there, or → to open its full analysis in the Choke Points tab.
 
-The browser polls `GET /api/hazards` every 10 minutes (CDN-cached for 5 min). GDACS geometry downloads are slow, so a storm can first appear as a position only. The server then asks the browser to re-poll after 60 s. Each source fails independently: a source that fails keeps its last good data and is named as unavailable in the panel. AI agents get the same data through the `get_ocean_hazards` MCP tool.
+The browser polls `GET /api/hazards` every 10 minutes (CDN-cached for 5 min). GDACS geometry downloads are slow, so a storm can first appear as a position only. The download finishes after the response (`after()`), is kept in Next's shared data cache, and the browser is asked to re-poll after 30 s. Each source fails independently: a source that fails keeps its last good data and is named as unavailable in the panel. AI agents get the same data through the `get_ocean_hazards` MCP tool.
 
 ### Ships on the map
 

@@ -9,6 +9,7 @@ import MapGL, { useControl, type MapRef } from "react-map-gl/maplibre";
 import type { StyleSpecification } from "maplibre-gl";
 import type { DensityData, GapsOk, RouteOk, VesselsData, ChokeList } from "@/lib/api";
 import { VESSEL_COLORS, vesselClass, vulnTier, TIER_RGB, type View } from "./theme";
+import { TROUBLE } from "./choke-story";
 
 export interface MapViewHandle {
   bounds(): { min_lon: number; min_lat: number; max_lon: number; max_lat: number } | null;
@@ -344,7 +345,7 @@ const MapView = forwardRef<MapViewHandle, MapViewProps>(function MapView(p, ref)
     if (!o || !info.layer) return null;
     const style = { background: "rgba(10,15,25,.92)", color: "#e6edf5", fontSize: "12px", borderRadius: "8px", padding: "6px 8px", border: "1px solid rgba(255,255,255,.08)" };
     if (info.layer.id === "vessels") return { html: `<b>${o.name || o.id}</b><br/>${o.type} · ${o.sog ?? "–"} kn`, style };
-    if (info.layer.id === "corridors") return { html: `<b>${o.name}</b><br/>Vulnerability ${o.vulnerability}/100`, style };
+    if (info.layer.id === "corridors") return { html: `<b>${String(o.name).replace(/ \(.*\)/, "")}</b><br/>${TROUBLE[vulnTier(o.vulnerability as number)]}`, style };
     if (info.layer.id === "gaps") {
       const pr = (o as { properties: { mapped_pct: number; mean_depth_m: number } }).properties;
       return { html: `<b>${pr.mapped_pct}% mapped</b><br/>mean depth ${pr.mean_depth_m.toLocaleString()} m`, style };
